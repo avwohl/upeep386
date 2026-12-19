@@ -159,6 +159,8 @@ jump threading, multi-instruction right-operand retargeting.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 
@@ -952,14 +954,6 @@ class PeepholeOptimizer:
                     ref_counts[name] = ref_counts.get(name, 0) + 1
             scope_ref_counts.append(ref_counts)
 
-        # Map each line idx to its scope idx.
-        def scope_idx_for(idx: int) -> int:
-            # Find largest j where boundaries[j] <= idx.
-            for j in range(len(boundaries) - 2, -1, -1):
-                if boundaries[j] <= idx:
-                    return j
-            return 0
-
         # Walk and drop unreferenced label definitions.
         out: list[Line] = []
         i = 0
@@ -970,7 +964,7 @@ class PeepholeOptimizer:
                 if stripped.endswith(":"):
                     name = stripped[:-1].strip()
                     if name.startswith("."):
-                        s_idx = scope_idx_for(i)
+                        s_idx = bisect_right(boundaries, i) - 1
                         in_scope = scope_ref_counts[s_idx].get(
                             name, 0
                         )
@@ -1396,8 +1390,8 @@ class PeepholeOptimizer:
                         push_idx: int | None = None
                         witness_idx: int | None = None
                         neutrals = 0
-                        for j_offset, ln in enumerate(
-                                out[i + 1:], start=i + 1):
+                        for j_offset in range(i + 1, len(out)):
+                            ln = out[j_offset]
                             if ln.kind in ("blank", "comment"):
                                 continue
                             if ln.kind != "instr":
@@ -1409,9 +1403,8 @@ class PeepholeOptimizer:
                                 # Find the witness — scan past
                                 # reg-neutral instrs (up to 10).
                                 w_neutrals = 0
-                                for k_offset, kln in enumerate(
-                                        out[j_offset + 1:],
-                                        start=j_offset + 1):
+                                for k_offset in range(j_offset + 1, len(out)):
+                                    kln = out[k_offset]
                                     if kln.kind in ("blank", "comment"):
                                         continue
                                     if kln.kind != "instr":
@@ -4483,35 +4476,21 @@ class PeepholeOptimizer:
         return ranges
 
     @staticmethod
-    def _compute_unused_regs_per_line(
-        lines: list[Line],
-    ) -> list[set[str] | None]:
-        """For each line index, return the set of GP registers that are
-        UNUSED in the function containing this line.
+    def _compute_unused_regs_per_line(lines: list[Line]) -> list[set[str]]:
+        """Share the register set across the lines in each function."""
+        out = []
+        for start, end in PeepholeOptimizer._function_ranges(lines):
+            unused = PeepholeOptimizer._unused_regs(lines, start, end)
+            out.extend([unused] * (end - start))
+        return out
 
-        A register is "unused" if no instruction in the function reads
-        or writes it (including sub-aliases). Such registers are safe
-        to clobber by a peephole rewrite — no prior write would have a
-        future read, and no future read of pre-clobber state matters.
-
-        Returns a list of length ``len(lines)``. Lines outside any
-        function (prelude before first global label) get ``None``.
-
-        Note: implicit register users (e.g., ``cdq``, ``idiv``,
-        ``mul``) are caught by their explicit operands when present;
-        we additionally treat the bare-form opcodes as reads of EAX
-        and EDX in those cases.
-        """
-        # Implicit register users: ops that reference EAX/EDX (or
-        # other regs) via implicit semantics, not just operands.
+    @staticmethod
+    def _unused_regs(lines: list[Line], start: int, end: int) -> set[str]:
+        """Check register aliases and implicit operands in one function."""
         IMPLICIT_EAX_USERS = {
             "cdq", "cwd", "cwde", "lodsd", "lodsw", "lodsb",
             "stosd", "stosw", "stosb", "scasd", "scasw", "scasb",
             "mul", "div", "idiv",
-            # `imul` only implicitly touches EAX/EDX in 1-operand
-            # form. The 2- and 3-operand forms have explicit
-            # destinations and don't touch EAX/EDX implicitly. We
-            # detect via operand-count below.
         }
         IMPLICIT_EDX_USERS = {
             "cdq", "cwd", "mul", "div", "idiv",
@@ -4529,48 +4508,36 @@ class PeepholeOptimizer:
             "loopz", "loopnz", "loop",
         }
         ALL_GP = {"eax", "ecx", "edx", "ebx", "esi", "edi"}
-        out: list[set[str] | None] = [None] * len(lines)
-        ranges = PeepholeOptimizer._function_ranges(lines)
         families_referenced = PeepholeOptimizer._families_referenced
-        for start, end in ranges:
-            referenced: set[str] = set()
-            for i in range(start, end):
-                line = lines[i]
-                if line.kind != "instr":
-                    continue
-                # Operand-level reference check — single regex pass
-                # per line via _families_referenced.
-                ops = line.operands
-                if ops:
-                    referenced |= families_referenced(ops) & ALL_GP
-                if referenced >= ALL_GP:
-                    # All 6 GP regs already referenced — nothing more
-                    # to learn from later instructions in this function.
-                    # Still need to walk to the end to set out[] so we
-                    # can drop the work shortly.
-                    break
-                # Implicit-reference ops.
-                op = line.op
-                if op in IMPLICIT_EAX_USERS:
-                    referenced.add("eax")
-                if op in IMPLICIT_EDX_USERS:
-                    referenced.add("edx")
-                # Special case for `imul`: only the 1-operand form
-                # implicitly touches EAX/EDX. 2-/3-operand forms
-                # have explicit destinations and don't.
-                if op == "imul" and "," not in (ops or ""):
-                    referenced.add("eax")
-                    referenced.add("edx")
-                if op in IMPLICIT_ESI_USERS:
-                    referenced.add("esi")
-                if op in IMPLICIT_EDI_USERS:
-                    referenced.add("edi")
-                if op in IMPLICIT_ECX_USERS:
-                    referenced.add("ecx")
-            unused = ALL_GP - referenced
-            for i in range(start, end):
-                out[i] = unused
-        return out
+        referenced: set[str] = set()
+        for i in range(start, end):
+            line = lines[i]
+            if line.kind != "instr":
+                continue
+            # Operand-level reference check — single regex pass
+            # per line via _families_referenced.
+            ops = line.operands
+            if ops:
+                referenced |= families_referenced(ops) & ALL_GP
+            if referenced >= ALL_GP:
+                return set()
+            # Implicit-reference ops.
+            op = line.op
+            if op in IMPLICIT_EAX_USERS:
+                referenced.add("eax")
+            if op in IMPLICIT_EDX_USERS:
+                referenced.add("edx")
+            # Only IMUL with one operand has implicit EAX and EDX operands.
+            if op == "imul" and "," not in (ops or ""):
+                referenced.add("eax")
+                referenced.add("edx")
+            if op in IMPLICIT_ESI_USERS:
+                referenced.add("esi")
+            if op in IMPLICIT_EDI_USERS:
+                referenced.add("edi")
+            if op in IMPLICIT_ECX_USERS:
+                referenced.add("ecx")
+        return ALL_GP - referenced
 
     @staticmethod
     def _compute_addr_taken_per_line(
@@ -7132,6 +7099,7 @@ class PeepholeOptimizer:
         """
         out: list[Line] = list(lines)
         n = len(out)
+        skip_labels = self._unused_local_labels(out)
 
         i = 0
         while i + 6 < n:
@@ -7218,31 +7186,7 @@ class PeepholeOptimizer:
                 i += 1
                 continue
             block_size = 7 + (1 if edx_clear else 0)
-            # Find the function scope.
-            scope = ""
-            for k in range(i, -1, -1):
-                pk = out[k]
-                if pk.kind == "label":
-                    name = pk.label
-                    if not name.startswith("."):
-                        scope = name
-                        break
-            scope_start = None
-            scope_end = n
-            cur_scope = ""
-            for k in range(n):
-                pk = out[k]
-                if pk.kind == "label":
-                    name = pk.label
-                    if not name.startswith("."):
-                        if cur_scope == scope:
-                            scope_end = k
-                            break
-                        if name == scope:
-                            scope_start = k
-                            cur_scope = scope
-                        else:
-                            cur_scope = name
+            scope_start, scope_end = self._function_scope(out, i)
             if scope_start is None:
                 i += 1
                 continue
@@ -7322,9 +7266,7 @@ class PeepholeOptimizer:
                 # consumer_op == "jnz": all-conditions-met goes to
                 # target. Insert `jmp .L_target` + skip label;
                 # retarget jccs to .L_skip.
-                skip_label = self._unique_local_label(
-                    out, base="bm_skip"
-                )
+                skip_label = next(skip_labels)
                 for k in jcc_indices:
                     pk = out[k]
                     indent = self._extract_indent(pk.raw)
@@ -7405,11 +7347,9 @@ class PeepholeOptimizer:
         Common in `if (a || b)`-style conditions where the codegen
         materializes the boolean for `test eax, eax` use.
         """
-        # Pre-pass: build list of all jcc target references for each
-        # local label. Used to verify .L_true is only referenced by
-        # jcc-to-true (and not also from elsewhere).
         out: list[Line] = list(lines)
         n = len(out)
+        skip_labels = self._unused_local_labels(out)
 
         i = 0
         fires = 0
@@ -7507,33 +7447,7 @@ class PeepholeOptimizer:
             # Compute the size of the block to drop: 7 instrs base +
             # 1 if edx_clear.
             block_size = 7 + (1 if edx_clear else 0)
-            # Find the function scope this lives in.
-            scope = ""
-            for k in range(i, -1, -1):
-                pk = out[k]
-                if pk.kind == "label":
-                    name = pk.label
-                    if not name.startswith("."):
-                        scope = name
-                        break
-            # Find all references to c_label within this scope. They
-            # must all be `jcc c_label` (any condition).
-            scope_start = None
-            scope_end = n
-            cur_scope = ""
-            for k in range(n):
-                pk = out[k]
-                if pk.kind == "label":
-                    name = pk.label
-                    if not name.startswith("."):
-                        if cur_scope == scope:
-                            scope_end = k
-                            break
-                        if name == scope:
-                            scope_start = k
-                            cur_scope = scope
-                        else:
-                            cur_scope = name
+            scope_start, scope_end = self._function_scope(out, i)
             if scope_start is None:
                 i += 1
                 continue
@@ -7587,9 +7501,7 @@ class PeepholeOptimizer:
                 # `jmp .L_target` + new synthetic skip label. Each
                 # prior jcc retargets .L_or_true → .L_skip.
                 # Generate a unique skip label name.
-                skip_label = self._unique_local_label(
-                    out, base="bm_skip"
-                )
+                skip_label = next(skip_labels)
                 # Rewrite each jcc's target.
                 for k in jcc_indices:
                     pk = out[k]
@@ -7622,13 +7534,24 @@ class PeepholeOptimizer:
             # followed G; let the loop reconsider.
         return out
 
-    def _unique_local_label(
-        self, lines: list[Line], base: str = "bm_skip",
-    ) -> str:
-        """Return a synthetic local label name (`.<base>_N`) that's
-        not already defined or referenced anywhere in `lines`. Used
-        when a peephole pass needs to insert a new label."""
-        # Collect all label names defined or referenced.
+    @staticmethod
+    def _function_scope(lines: list[Line], i: int) -> tuple[int | None, int]:
+        """Find the global labels on each side of the current instruction."""
+        for start in range(i, -1, -1):
+            line = lines[start]
+            if line.kind == "label" and not line.label.startswith("."):
+                break
+        else:
+            return None, len(lines)
+        for end in range(i + 1, len(lines)):
+            line = lines[end]
+            if line.kind == "label" and not line.label.startswith("."):
+                return start, end
+        return start, len(lines)
+
+    @staticmethod
+    def _unused_local_labels(lines: list[Line]) -> Iterator[str]:
+        """Scan definitions and references once, when a pass needs its first label."""
         used: set[str] = set()
         for ln in lines:
             if ln.kind == "label":
@@ -7638,12 +7561,11 @@ class PeepholeOptimizer:
                     tok = tok.strip()
                     if tok.startswith("."):
                         used.add(tok)
-        # Find first unused.
         n = 0
         while True:
-            cand = f".{base}_{n}"
+            cand = f".bm_skip_{n}"
             if cand not in used:
-                return cand
+                yield cand
             n += 1
 
     # Map NASM size keyword to the EAX-family sub-register that
@@ -8086,8 +8008,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{dst_reg}, {new_src}",
             )
-            new_out = out[:i] + [new_line] + out[i + 2:]
-            out = new_out
+            out[i:i + 2] = [new_line]
             self.stats["disp_load_collapse"] = (
                 self.stats.get(
                     "disp_load_collapse", 0
@@ -8390,8 +8311,7 @@ class PeepholeOptimizer:
                 op=opname,
                 operands=f"{dst_reg}, {new_src}",
             )
-            new_out = out[:i] + [new_line] + out[i + 3:]
-            out = new_out
+            out[i:i + 3] = [new_line]
             self.stats["index_load_collapse"] = (
                 self.stats.get(
                     "index_load_collapse", 0
@@ -8545,8 +8465,7 @@ class PeepholeOptimizer:
                 op=opname,
                 operands=f"{dst_reg}, {new_src}",
             )
-            new_out = out[:i] + [new_line] + out[i + 3:]
-            out = new_out
+            out[i:i + 3] = [new_line]
             self.stats["index_load_collapse_label"] = (
                 self.stats.get(
                     "index_load_collapse_label", 0
@@ -8737,7 +8656,7 @@ class PeepholeOptimizer:
                 op=opname,
                 operands=f"{dst_reg}, {new_src}",
             )
-            out = out[:i] + [new_line] + out[i + 4:]
+            out[i:i + 4] = [new_line]
             self.stats["mov_label_shl_add_load_to_sib"] = (
                 self.stats.get(
                     "mov_label_shl_add_load_to_sib", 0
@@ -8912,11 +8831,8 @@ class PeepholeOptimizer:
                 op=opname,
                 operands=f"{b_dst}, {label}",
             )
-            new_out = (
-                out[:i] + out[i + 1:b_idx]
-                + [new_line] + out[b_idx + 1:]
-            )
-            out = new_out
+            out[b_idx] = new_line
+            del out[i]
             self.stats["chain_label_to_add_operand"] = (
                 self.stats.get(
                     "chain_label_to_add_operand", 0
@@ -8995,7 +8911,7 @@ class PeepholeOptimizer:
                 op="push",
                 operands=new_src,
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["push_disp_collapse"] = (
                 self.stats.get("push_disp_collapse", 0) + 1
             )
@@ -9051,7 +8967,7 @@ class PeepholeOptimizer:
         SCALE = {1: 2, 2: 4, 3: 8}
         LOAD_OPS = {"mov", "movsx", "movzx"}
         out = list(lines)
-        unused_per_line: list[set[str] | None] | None = None
+        unused_per_line: list[set[str]] | None = None
         i = 0
         while i + 4 < len(out):
             a = out[i]
@@ -9185,7 +9101,7 @@ class PeepholeOptimizer:
                     unused_per_line = (
                         self._compute_unused_regs_per_line(out)
                     )
-                func_unused = unused_per_line[i] or set()
+                func_unused = unused_per_line[i]
                 for free_reg in ("edx", "esi", "edi", "ebx"):
                     if free_reg in (base_reg, idx_reg, xfer_reg):
                         continue
@@ -9222,7 +9138,7 @@ class PeepholeOptimizer:
                         op="mov",
                         operands=f"{new_e_dst}, {free_reg}",
                     )
-                    out = out[:i] + [new_d, new_e] + out[i + 5:]
+                    out[i:i + 5] = [new_d, new_e]
                     self.stats["index_store_sib_full"] = (
                         self.stats.get(
                             "index_store_sib_full", 0
@@ -9258,11 +9174,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{new_e_dst}, {xfer_reg}",
             )
-            out = (
-                out[:i]
-                + [a, b, new_d, new_e]
-                + out[i + 5:]
-            )
+            out[i + 2:i + 5] = [new_d, new_e]
             self.stats["index_store_xfer_collapse"] = (
                 self.stats.get(
                     "index_store_xfer_collapse", 0
@@ -9359,7 +9271,7 @@ class PeepholeOptimizer:
                 op="push",
                 operands=new_src,
             )
-            out = out[:i] + [new_line] + out[i + 3:]
+            out[i:i + 3] = [new_line]
             self.stats["push_index_collapse"] = (
                 self.stats.get("push_index_collapse", 0) + 1
             )
@@ -9483,19 +9395,13 @@ class PeepholeOptimizer:
                         operands=f"eax, {store_dest}",
                     )
                     replace_lines.append(reload_line)
-                new_out = []
-                new_out.extend(out[:push_idx])
-                new_out.extend(
-                    out[push_idx + 1: i - tail_count + 1]
-                )
-                new_out.extend(replace_lines)
-                new_out.extend(out[i + 1:])
+                out[i - tail_count + 1:i + 1] = replace_lines
+                del out[push_idx]
                 self.stats["compound_assign_collapse"] = (
                     self.stats.get(
                         "compound_assign_collapse", 0
                     ) + 1
                 )
-                out = new_out
                 # Restart from the rewrite point (chain start).
                 i = push_idx
                 continue
@@ -10381,7 +10287,7 @@ class PeepholeOptimizer:
                 op="pop",
                 operands="ecx",
             )
-            out = out[:i] + [new_pop, c] + out[i + 3:]
+            out[i:i + 3] = [new_pop, c]
             self.stats["transfer_pop_collapse"] = (
                 self.stats.get("transfer_pop_collapse", 0) + 1
             )
@@ -10498,7 +10404,7 @@ class PeepholeOptimizer:
                 op="pop",
                 operands="ecx",
             )
-            out = out[:i] + [new_pop, c] + out[i + 3:]
+            out[i:i + 3] = [new_pop, c]
             self.stats["transfer_pop_cmp_collapse"] = (
                 self.stats.get("transfer_pop_cmp_collapse", 0) + 1
             )
@@ -10619,12 +10525,7 @@ class PeepholeOptimizer:
                 op=d.op,
                 operands=f"{reg1}, {reg1}",
             )
-            out = (
-                out[:a_idx]
-                + [b]
-                + [new_d]
-                + out[d_idx + 1:]
-            )
+            out[a_idx:d_idx + 1] = [b, new_d]
             self.stats["dup_push_pop_self_op"] = (
                 self.stats.get("dup_push_pop_self_op", 0) + 1
             )
@@ -10850,13 +10751,9 @@ class PeepholeOptimizer:
                 op=op_line.op,
                 operands=f"{reg1}, {mem_text}",
             )
-            new_out = []
-            new_out.extend(out[:i])  # before push
-            new_out.extend(out[i + 1:pop_idx])  # chain (drop push)
-            new_out.extend(out[pop_idx + 1:op_idx])  # between pop & op
-            new_out.append(new_op_line)
-            new_out.extend(out[op_idx + 1:])
-            out = new_out
+            out[op_idx] = new_op_line
+            del out[pop_idx]
+            del out[i]
             self.stats["push_pop_op_to_memop"] = (
                 self.stats.get("push_pop_op_to_memop", 0) + 1
             )
@@ -11108,13 +11005,9 @@ class PeepholeOptimizer:
                 op=op_line.op,
                 operands=f"{target}, {push_reg}",
             )
-            new_out = []
-            new_out.extend(out[:i])
-            new_out.extend(out[i + 1:pop_idx])
-            new_out.extend(out[pop_idx + 1:op_idx])
-            new_out.append(new_op_line)
-            new_out.extend(out[op_idx + 1:])
-            out = new_out
+            out[op_idx] = new_op_line
+            del out[pop_idx]
+            del out[i]
             self.stats["push_pop_register_op"] = (
                 self.stats.get("push_pop_register_op", 0) + 1
             )
@@ -11397,10 +11290,8 @@ class PeepholeOptimizer:
                 i += 1
                 continue
             # Drop xor and or.
-            new_out = list(out[:i])
-            new_out.extend(out[i + 1:or_idx])  # chain (drop xor)
-            new_out.extend(out[or_idx + 1:])  # drop or
-            out = new_out
+            del out[or_idx]
+            del out[i]
             self.stats["dead_xor_or_chain_drop"] = (
                 self.stats.get("dead_xor_or_chain_drop", 0) + 1
             )
@@ -11601,18 +11492,8 @@ class PeepholeOptimizer:
                 raw=new_raw, kind="instr",
                 op="mov", operands=f"{a_dst_low}, {chain_acc}",
             )
-            if chain_start == i + 1:
-                # No intervening — original behavior.
-                new_out = list(out[:i])
-                new_out.append(new_mov)
-                new_out.extend(out[chain_end:])
-            else:
-                # Keep A, keep intervening, replace chain.
-                new_out = list(out[:i + 1])
-                new_out.extend(out[i + 1:chain_start])
-                new_out.append(new_mov)
-                new_out.extend(out[chain_end:])
-            out = new_out
+            start = i if chain_start == i + 1 else chain_start
+            out[start:chain_end] = [new_mov]
             self.stats["const_fold_chain"] = (
                 self.stats.get("const_fold_chain", 0) + chain_count
             )
@@ -11776,13 +11657,9 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{m_dst.strip()}, {x_reg}",
             )
-            new_out = []
-            new_out.extend(out[:i])  # before xor
-            new_out.extend(out[i + 1:or_idx])  # chain (drop xor)
-            new_out.extend(out[or_idx + 1:mov_idx])  # between or & mov (drop or)
-            new_out.append(new_mov_line)
-            new_out.extend(out[mov_idx + 1:])
-            out = new_out
+            out[mov_idx] = new_mov_line
+            del out[or_idx]
+            del out[i]
             self.stats["xor_or_store_collapse"] = (
                 self.stats.get("xor_or_store_collapse", 0) + 1
             )
@@ -12218,7 +12095,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{r2}, {new_src}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["label_load_collapse"] = (
                 self.stats.get("label_load_collapse", 0) + 1
             )
@@ -12331,7 +12208,7 @@ class PeepholeOptimizer:
                 op="push",
                 operands=new_push_src,
             )
-            out = out[:i] + [new_pop, new_push] + out[i + 4:]
+            out[i:i + 4] = [new_pop, new_push]
             self.stats["pop_index_push_collapse"] = (
                 self.stats.get(
                     "pop_index_push_collapse", 0
@@ -12457,7 +12334,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{d_dst}, {new_load_src}",
             )
-            out = out[:i] + [new_pop, new_load] + out[i + 4:]
+            out[i:i + 4] = [new_pop, new_load]
             self.stats["pop_index_load_collapse"] = (
                 self.stats.get(
                     "pop_index_load_collapse", 0
@@ -12606,11 +12483,8 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{target_reg}, {stripped}",
             )
-            new_out = (
-                out[:i] + out[i + 1: match_idx]
-                + [new_mov] + out[match_idx + 1:]
-            )
-            out = new_out
+            out[match_idx] = new_mov
+            del out[i]
             self.stats["push_pop_to_mov"] = (
                 self.stats.get("push_pop_to_mov", 0) + 1
             )
@@ -12846,7 +12720,7 @@ class PeepholeOptimizer:
                 raw=new_raw, kind="instr", op=opname,
                 operands=f"{dst_reg}, {new_src}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["sib_const_index_fold"] = (
                 self.stats.get("sib_const_index_fold", 0) + 1
             )
@@ -12995,7 +12869,7 @@ class PeepholeOptimizer:
                 raw=new_raw, kind="instr", op="push",
                 operands=new_src,
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["push_const_index_fold"] = (
                 self.stats.get("push_const_index_fold", 0) + 1
             )
@@ -13034,7 +12908,7 @@ class PeepholeOptimizer:
                 i += 1
                 continue
             # Replace 4 lines with 1.
-            out = out[:i] + [packed] + out[i + 4:]
+            out[i:i + 4] = [packed]
             self.stats["byte_stores_to_dword"] = (
                 self.stats.get("byte_stores_to_dword", 0) + 1
             )
@@ -13176,7 +13050,7 @@ class PeepholeOptimizer:
                 op="push",
                 operands=new_src,
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["label_push_collapse"] = (
                 self.stats.get("label_push_collapse", 0) + 1
             )
@@ -13270,7 +13144,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{new_dst}, {b_src}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["label_store_collapse"] = (
                 self.stats.get("label_store_collapse", 0) + 1
             )
@@ -13389,7 +13263,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{r2}, {size_kw}{new_src}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["lea_load_collapse"] = (
                 self.stats.get("lea_load_collapse", 0) + 1
             )
@@ -13529,7 +13403,8 @@ class PeepholeOptimizer:
                 raw=new_raw, kind="instr",
                 op="mov", operands=f"{r2}, {new_b_src}",
             )
-            out = out[:i] + out[i + 1:j] + [new_b] + out[j + 1:]
+            out[j] = new_b
+            del out[i]
             self.stats["lea_sib_load_collapse"] = (
                 self.stats.get("lea_sib_load_collapse", 0) + 1
             )
@@ -13857,7 +13732,7 @@ class PeepholeOptimizer:
                 op=opname,
                 operands=new_operands,
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["lea_sib_label_load_collapse"] = (
                 self.stats.get(
                     "lea_sib_label_load_collapse", 0
@@ -14036,7 +13911,8 @@ class PeepholeOptimizer:
                 raw=new_raw, kind="instr",
                 op=b.op, operands=f"{r2}, {new_addr}",
             )
-            out = out[:i] + out[i + 1:j] + [new_b] + out[j + 1:]
+            out[j] = new_b
+            del out[i]
             self.stats["lea_self_sib_into_load"] = (
                 self.stats.get("lea_self_sib_into_load", 0) + 1
             )
@@ -14119,7 +13995,7 @@ class PeepholeOptimizer:
                 op="lea",
                 operands=f"{r1}, {new_src}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["lea_offset_fold"] = (
                 self.stats.get("lea_offset_fold", 0) + 1
             )
@@ -14182,7 +14058,7 @@ class PeepholeOptimizer:
                 op="lea",
                 operands=f"{b_dst}, {base}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["lea_forward_to_reg"] = (
                 self.stats.get("lea_forward_to_reg", 0) + 1
             )
@@ -14290,7 +14166,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{new_dst}, {b_src}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["lea_store_collapse"] = (
                 self.stats.get("lea_store_collapse", 0) + 1
             )
@@ -15198,7 +15074,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{b_dst}, {src}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["value_forward_to_reg"] = (
                 self.stats.get("value_forward_to_reg", 0) + 1
             )
@@ -15741,7 +15617,7 @@ class PeepholeOptimizer:
                     raw=new_raw, kind="instr", op="mov",
                     operands=f"{r2}, {r1}",
                 )
-                out = out[:i + 2] + [new_line] + out[i + 4:]
+                out[i + 2:i + 4] = [new_line]
                 self.stats["dup_load_chain_to_copy"] = (
                     self.stats.get("dup_load_chain_to_copy", 0) + 1
                 )
@@ -15757,11 +15633,7 @@ class PeepholeOptimizer:
                     raw=new_raw, kind="instr", op="mov",
                     operands=f"{r2}, {r1}",
                 )
-                out = (
-                    out[:i + 1]
-                    + [new_line, b, d]
-                    + out[i + 4:]
-                )
+                out[i + 1:i + 3] = [new_line, b]
                 self.stats["dup_load_chain_to_copy_diff_off"] = (
                     self.stats.get(
                         "dup_load_chain_to_copy_diff_off", 0
@@ -15876,7 +15748,7 @@ class PeepholeOptimizer:
                 raw=new_c_raw, kind="instr", op="mov",
                 operands=f"{r1}, {new_c_addr}",
             )
-            out = out[:i] + [new_a, new_c, d] + out[i + 4:]
+            out[i:i + 4] = [new_a, new_c, d]
             self.stats["copy_save_deref_collapse"] = (
                 self.stats.get("copy_save_deref_collapse", 0) + 1
             )
@@ -15975,7 +15847,7 @@ class PeepholeOptimizer:
                 op="mov",
                 operands=f"{r2}, {r1}",
             )
-            out = out[:i + 1] + [new_line] + out[i + 2:]
+            out[i + 1] = new_line
             self.stats["dup_load_to_copy"] = (
                 self.stats.get("dup_load_to_copy", 0) + 1
             )
@@ -16202,17 +16074,12 @@ class PeepholeOptimizer:
                 raw=new_b_raw, kind="instr", op="mov",
                 operands=f"{r1}, {new_b_addr}",
             )
-            # Replace A and B with new_a and new_b; drop D; keep
-            # everything else.
-            out = (
-                out[:i]
-                + [new_a, new_b]
-                + out[i + 2:d_idx]
-                + out[d_idx + 1:]
-            )
-            addr_taken_per_line = self._compute_addr_taken_per_line(
-                out
-            )
+            # Only MOV instructions change. All LEA instructions and
+            # function labels stay in place relative to the other lines.
+            out[i] = new_a
+            out[i + 1] = new_b
+            del out[d_idx]
+            del addr_taken_per_line[d_idx]
             self.stats["dup_load_with_intermediate"] = (
                 self.stats.get("dup_load_with_intermediate", 0) + 1
             )
@@ -17298,11 +17165,7 @@ class PeepholeOptimizer:
                     operands=f"{c_dst}, {opnd_norm}",
                 )
             # B unchanged.
-            out = (
-                out[:i]
-                + [new_load, new_cmp, b]
-                + out[i + 3:]
-            )
+            out[i:i + 3] = [new_load, new_cmp, b]
             self.stats["uncollapse_cmp_when_reload"] = (
                 self.stats.get("uncollapse_cmp_when_reload", 0) + 1
             )
@@ -17420,7 +17283,7 @@ class PeepholeOptimizer:
                 i += 1
                 continue
             # All checks passed. Drop D.
-            out = out[:d_idx] + out[d_idx + 1:]
+            del out[d_idx]
             self.stats["redundant_cmp_at_label"] = (
                 self.stats.get("redundant_cmp_at_label", 0) + 1
             )
@@ -17522,7 +17385,7 @@ class PeepholeOptimizer:
                 raw=new_raw, kind="instr", op=a.op,
                 operands=f"{a_src_clean}, {a_dst}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["op_mem_to_reg_collapse"] = (
                 self.stats.get("op_mem_to_reg_collapse", 0) + 1
             )
@@ -17579,7 +17442,12 @@ class PeepholeOptimizer:
         - REG dead after the consumer.
         """
         out = list(lines)
-        unused_per_line = self._compute_unused_regs_per_line(out)
+        # Keep label positions fixed for jumps across functions.
+        # Liveness checks skip blanks. Remove only the temporary blanks at the end.
+        removed = Line(raw="", kind="blank")
+        ranges = iter(self._function_ranges(out))
+        start, end = next(ranges)
+        unused = None
         # Preference order for the free register: EDX (cdecl
         # scratch, no callee-save cost) > caller-saved scratch.
         FREE_REG_ORDER = ["edx", "esi", "edi", "ebx"]
@@ -17683,7 +17551,11 @@ class PeepholeOptimizer:
                 i += 1
                 continue
             # Pick a free register.
-            unused = unused_per_line[i] or set()
+            while i >= end:
+                start, end = next(ranges)
+                unused = None
+            if unused is None:
+                unused = self._unused_regs(out, start, end)
             free_reg = None
             for cand in FREE_REG_ORDER:
                 if cand in unused and cand != target_reg:
@@ -17721,19 +17593,18 @@ class PeepholeOptimizer:
                 kind="instr", op=cons_op,
                 operands=new_consumer_operands,
             )
-            out = (
-                out[:i] + [new_mov]
-                + out[i + 1:match_idx]
-                # drop pop
-                + [new_consumer]
-                + out[cons_idx + 1:]
-            )
-            unused_per_line = self._compute_unused_regs_per_line(out)
+            out[i] = new_mov
+            for k in range(match_idx, cons_idx):
+                out[k] = removed
+            out[cons_idx] = new_consumer
+            # The old target can become free. Check this function again
+            # only if another candidate needs a register.
+            unused = None
             self.stats["push_pop_to_free_reg"] = (
                 self.stats.get("push_pop_to_free_reg", 0) + 1
             )
-            # Don't advance — re-check from current pos.
-        return out
+            i += 1
+        return [line for line in out if line is not removed]
 
     @staticmethod
     def _retarget_reg_in_operands(
@@ -17934,7 +17805,7 @@ class PeepholeOptimizer:
                 i += 1
                 continue
             # All checks passed. Drop E and F.
-            out = out[:b_idx + 3] + out[b_idx + 5:]
+            del out[b_idx + 3:b_idx + 5]
             self.stats["redundant_recompute_after_cmp"] = (
                 self.stats.get(
                     "redundant_recompute_after_cmp", 0
@@ -18078,7 +17949,7 @@ class PeepholeOptimizer:
                 raw=new_raw, kind="instr", op="mov",
                 operands=f"{b_dst}, {r1}",
             )
-            out = out[:i] + [new_line] + out[i + 2:]
+            out[i:i + 2] = [new_line]
             self.stats["xfer_store_collapse"] = (
                 self.stats.get("xfer_store_collapse", 0) + 1
             )
@@ -18188,9 +18059,8 @@ class PeepholeOptimizer:
                 continue
             # BASE dead after C — the rewrite leaves BASE = address
             # (its pre-A value) instead of the original (= SRC).
-            if not self._reg_dead_after(
-                out, i + 3, base, treat_as_scratch=True
-            ):
+            # The load can also set the return value in EAX or EDX.
+            if not self._reg_dead_after(out, i + 3, base):
                 i += 1
                 continue
             # Rewrite. A': `mov XFER, SRC`; C': `mov [BASE], XFER`.
@@ -18207,7 +18077,7 @@ class PeepholeOptimizer:
                 raw=new_c_raw, kind="instr", op="mov",
                 operands=f"{new_c_dst}, {xfer}",
             )
-            out = out[:i] + [new_a, new_c] + out[i + 3:]
+            out[i:i + 3] = [new_a, new_c]
             self.stats["xfer_load_store_collapse"] = (
                 self.stats.get(
                     "xfer_load_store_collapse", 0
@@ -18313,7 +18183,7 @@ class PeepholeOptimizer:
                 kind="instr", op=b.op,
                 operands=f"{c_dst}, {b_imm}",
             )
-            out = out[:i] + [new_a, new_b] + out[i + 3:]
+            out[i:i + 3] = [new_a, new_b]
             self.stats["load_add_xfer_forward"] = (
                 self.stats.get("load_add_xfer_forward", 0) + 1
             )
@@ -19003,7 +18873,7 @@ class PeepholeOptimizer:
             )
         # Apply replacements in reverse so earlier indices remain valid.
         for start, end, new_lines in reversed(replacements):
-            out = out[:start] + new_lines + out[end:]
+            out[start:end] = new_lines
         return out
 
     @staticmethod
@@ -19282,7 +19152,7 @@ class PeepholeOptimizer:
                 self.stats.get("drop_dead_frame_alloc", 0) + 1
             )
         for start, end, new_lines in reversed(replacements):
-            out = out[:start] + new_lines + out[end:]
+            out[start:end] = new_lines
         return out
 
     @staticmethod

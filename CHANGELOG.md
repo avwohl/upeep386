@@ -2,6 +2,34 @@
 
 All notable changes to upeep386 are documented here.
 
+## 0.2.2 — 2026-12-19
+
+- Preserve the return value when a function stores it through a pointer.
+  The optimizer could exchange the address and the value in EAX or EDX.
+  The function then returned the address. The `gsl-ran3` test now gives
+  all 16 correct results. The `lc-952` test returns the correct result
+  after 2,509 instructions. Previously, it reached the limit of
+  50 million instructions.
+- In the FreeDOS MicroPython build, this fix changes one function.
+  When `igmp_lookup_group` adds the first group, it now returns the
+  pointer to that group. Previously it returned the address of the
+  field that holds the pointer.
+- Reduce the time to optimize large assembly files. Check register use
+  in the function that changes. Reuse address information when the
+  optimizer removes a load.
+- Make local instruction changes without a copy of the full file.
+  Check for label conflicts once per pass that needs new labels.
+
+We tested the speed changes separately from the return value fix.
+The FreeDOS MicroPython 0.2.4 build used uc386 0.3.0 and uc_core 0.6.0.
+It compiled 242 files and assembled the image in 9 minutes 58 seconds.
+We stopped the earlier build with upeep386 0.2.1 after 70 minutes in
+the compiler. All 164 port tests passed with the new optimizer.
+
+We also compared the speed changes with 0.2.1 on 1,005 programs from
+uc80. We ran the optimizer twice per program. All 2,010 comparisons
+gave the same assembly and the same counts for each optimization.
+
 ## 0.2.1 — 2026-08-20
 
 Two peephole miscompiles, both in `upeep386/peephole.py`. Both are reached by

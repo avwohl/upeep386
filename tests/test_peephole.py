@@ -10931,6 +10931,7 @@ def test_xfer_load_store_collapse_basic():
         "        mov     ecx, eax\n"  # xfer
         "        mov     eax, [ebp + 12]\n"  # load value
         "        mov     [ecx], eax\n"  # store via xfer
+        "        mov     eax, 7\n"  # Replace the value before the return.
         "        leave\n"
         "        ret\n"
     )
@@ -10943,6 +10944,24 @@ def test_xfer_load_store_collapse_basic():
     # The store goes through the original BASE register.
     assert "mov     [eax], ecx" in out
     assert opt.stats.get("xfer_load_store_collapse") == 1
+
+
+def test_xfer_load_store_preserves_return_registers():
+    """The function stores a value and returns the same value."""
+    for reg in ("eax", "edx"):
+        asm = (
+            "_f:\n"
+            f"        add     {reg}, _g_arr\n"
+            f"        mov     ecx, {reg}\n"
+            f"        mov     {reg}, [ebp + 12]\n"
+            f"        mov     [ecx], {reg}\n"
+            ".epilogue:\n"
+            "        leave\n"
+            "        ret\n"
+        )
+        out = optimize(asm)
+        assert f"mov     {reg}, [ebp + 12]" in out
+        assert f"mov     [ecx], {reg}" in out
 
 
 def test_xfer_load_store_collapse_skips_when_xfer_alive():
@@ -11026,6 +11045,7 @@ def test_xfer_load_store_collapse_struct_store_pattern():
         "        mov     ecx, eax\n"
         "        mov     eax, [ebp + 16]\n"
         "        mov     [ecx], eax\n"
+        "        mov     eax, 7\n"  # Replace the value before the return.
         "        leave\n"
         "        ret\n"
     )
