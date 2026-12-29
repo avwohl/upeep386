@@ -3,7 +3,7 @@
 Language-agnostic NASM-text optimizer for compilers targeting the
 **Intel 386 (x86-32) processor**. Three composable passes:
 
-* **peephole** — pattern-based instruction rewriting to fixed point
+* **peephole** — pattern-based instruction rewriting for 32-bit NASM
   (binop_collapse, setcc_jcc_collapse, mov_zero_to_xor, …).
 * **asm_dce** — call/reference-graph dead-code elimination,
   walking reachability from `_start` / `_main` over the call
@@ -23,33 +23,43 @@ shared across compilers for the same target.
 Extracted from [uc386](https://github.com/avwohl/uc386) (the C23 →
 i386/DOS compiler) for shared use by
 [ucpp386](https://github.com/avwohl/ucpp386) (the C++ sibling).
-Both compilers emit NASM in the same dialect and benefit from the
-same rewrites — vtables and templates in ucpp386 make the asm-DCE
-cascade and the inline-load collapses *more* important, not less,
-than they are for C.
+Both compilers use the same NASM conventions.
 
 ## Install
 
-	pip install upeep386
+Use Python 3.10 or later for upeep386. Use Python 3.11 or later
+when working with uc386.
 
-Or from source:
+```sh
+python -m pip install upeep386
+```
 
-	pip install -e .
+To test the current checkout, run these commands from its root.
+
+```sh
+python -m pip install -e ".[dev]"
+python -m pytest tests
+```
 
 ## Quick start
 
 	from upeep386 import optimize, dce, parse_libc
 
 	asm = compiler.emit(...)
-	asm = optimize(asm)          # peephole patterns to fixed point
+	asm = optimize(asm)          # apply peephole patterns
 	asm = dce(asm)               # drop unreachable functions / labels
 	# parse_libc(libc_asm) lets the host include only the libc
 	# routines the user actually references.
 
-## Pattern list (current)
+## Selected patterns
 
-Runs to fixed point. Patterns the optimizer applies:
+`optimize` runs at most ten passes. It stops after a pass leaves the
+line count unchanged.
 
+- When folding address calculations into loads, stores and pushes,
+  the optimizer wraps the displacement to 32 bits and writes a signed
+  offset. For example, adding `0xfffffffc` to `ebx` gives `[ebx - 4]`.
+  This keeps the 386 address and avoids NASM overflow warnings.
 - `dead_after_terminator` — drop instructions between unconditional
   `jmp`/`ret` and the next label/directive.
 - `jmp_to_next_label` — drop `jmp X` immediately followed by `X:`.
@@ -70,8 +80,8 @@ Runs to fixed point. Patterns the optimizer applies:
 - `store_load_collapse` — drop the redundant load after a store of
   the same register to the same address.
 
-See `upeep386/peephole.py` docstring for the complete pattern
-description and bytes saved per pattern.
+See [the optimizer](https://github.com/avwohl/upeep386/blob/main/upeep386/peephole.py)
+for the pass order and the conditions for each rewrite.
 
 ## Input contract
 
@@ -82,8 +92,8 @@ Input is exactly what uc386 / ucpp386 emit. The optimizer assumes:
 - Top-level labels at column 0: `_name:` (multi-underscore prefixes
   allowed for `__start`, `___builtin_*`).
 - Local labels inside functions: `.local:`.
-- cdecl calling convention; `EAX` is the return register; `EBP` is
-  the frame pointer.
+- The cdecl calling convention with `EBP` as the frame pointer.
+  Integer results use `EAX` or `EDX:EAX` for 64-bit values.
 - No macro expansion required at this layer — input is post-
   preprocessor literal NASM.
 

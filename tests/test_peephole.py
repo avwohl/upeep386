@@ -8875,6 +8875,48 @@ def test_sib_const_index_fold_negative_displacement():
     assert "mov     eax, [eax + 4]" in out
 
 
+def test_folded_add_uses_signed_displacement():
+    for op, expected in (
+        ("mov     eax, [eax]", "mov     eax, [eax - 8]"),
+        ("mov     [eax], ecx", "mov     [eax - 8], ecx"),
+        ("push    dword [eax]", "push    dword [eax - 8]"),
+    ):
+        tail = "        pop     edx\n" if op.startswith("push") else ""
+        asm = (
+            "_f:\n"
+            "        add     eax, 4294967288\n"
+            f"        {op}\n"
+            "        mov     eax, [ebp + 8]\n"
+            f"{tail}"
+            "        ret\n"
+        )
+        assert expected in optimize(asm), optimize(asm)
+
+
+def test_constant_index_wraps_at_32_bits():
+    """Fold the complete effective offset into one signed displacement."""
+    for index, scale, disp, expected in (
+        ("4294967293", 4, "", "[eax - 12]"),
+        ("0xfffffffe", 8, " + 16", "[eax]"),
+        ("0x1fffffff", 4, " + 4", "[eax - 2147483648]"),
+        ("-0x20000000", 4, " - 1", "[eax + 2147483647]"),
+        ("0x80000000", 2, " + 12", "[eax + 12]"),
+    ):
+        for op, tail in (
+            ("mov     eax, ", ""),
+            ("push    dword ", "        pop     edx\n"),
+        ):
+            asm = (
+                "_f:\n"
+                f"        mov     ecx, {index}\n"
+                f"        {op}[eax + ecx*{scale}{disp}]\n"
+                "        mov     eax, [eax + 4]\n"
+                f"{tail}"
+                "        ret\n"
+            )
+            assert op + expected in optimize(asm), asm
+
+
 def test_sib_const_index_fold_negative_result_disp():
     """`mov ecx, 1; mov eax, [eax + ecx*4 - 16]` → `[eax - 12]`."""
     asm = (

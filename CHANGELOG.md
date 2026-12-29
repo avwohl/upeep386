@@ -2,6 +2,12 @@
 
 All notable changes to upeep386 are documented here.
 
+## 0.2.3 — 2026-12-29
+
+- Use signed 32-bit displacements when folding an index or addition
+  into a load, store or push. Negative indexes such as `p[-3]` now assemble without
+  NASM overflow warnings.
+
 ## 0.2.2 — 2026-12-19
 
 - Preserve the return value when a function stores it through a pointer.

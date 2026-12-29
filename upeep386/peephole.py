@@ -7918,6 +7918,18 @@ class PeepholeOptimizer:
         "sp": "esp",
     }
 
+    @staticmethod
+    def _folded_address(base: str, offset: int) -> str:
+        """Format a folded displacement as a signed 386 offset."""
+        # Address arithmetic wraps at 32 bits, including the final addition.
+        offset &= 0xFFFFFFFF
+        if offset & 0x80000000:
+            offset -= 0x100000000
+        if not offset:
+            return f"[{base}]"
+        sign = "+" if offset > 0 else "-"
+        return f"[{base} {sign} {abs(offset)}]"
+
     def _pass_disp_load_collapse(
         self, lines: list[Line]
     ) -> list[Line]:
@@ -7999,8 +8011,7 @@ class PeepholeOptimizer:
                 continue
             # Build the rewritten mov.
             indent = self._extract_indent(b.raw)
-            sign = "+" if disp >= 0 else "-"
-            new_src = f"[{reg} {sign} {abs(disp)}]"
+            new_src = self._folded_address(reg, disp)
             new_raw = f"{indent}mov     {dst_reg}, {new_src}"
             new_line = Line(
                 raw=new_raw,
@@ -8150,10 +8161,7 @@ class PeepholeOptimizer:
             # Apply: drop line A, rewrite line at store_idx with
             # `mov [REG + DISP], SRC`.
             indent = self._extract_indent(out[store_idx].raw)
-            sign = "+" if disp >= 0 else "-"
-            new_dst = (
-                f"{store_size_prefix}[{reg} {sign} {abs(disp)}]"
-            )
+            new_dst = store_size_prefix + self._folded_address(reg, disp)
             new_raw = f"{indent}mov     {new_dst}, {store_src}"
             new_line = Line(
                 raw=new_raw, kind="instr", op="mov",
@@ -8902,8 +8910,7 @@ class PeepholeOptimizer:
                 i += 1
                 continue
             indent = self._extract_indent(b.raw)
-            sign = "+" if disp >= 0 else "-"
-            new_src = f"dword [{reg} {sign} {abs(disp)}]"
+            new_src = "dword " + self._folded_address(reg, disp)
             new_raw = f"{indent}push    {new_src}"
             new_line = Line(
                 raw=new_raw,
@@ -12698,19 +12705,10 @@ class PeepholeOptimizer:
                 if not self._reg_dead_after(out, i + 2, idx_reg):
                     i += 1
                     continue
-            # Compute new displacement.
-            new_disp = imm_val * scale + disp
             indent = self._extract_indent(b.raw)
-            if new_disp == 0:
-                new_src = f"{size_prefix}[{base_reg}]"
-            elif new_disp > 0:
-                new_src = (
-                    f"{size_prefix}[{base_reg} + {new_disp}]"
-                )
-            else:
-                new_src = (
-                    f"{size_prefix}[{base_reg} - {-new_disp}]"
-                )
+            new_src = size_prefix + self._folded_address(
+                base_reg, imm_val * scale + disp
+            )
             opname = b.op  # mov / movsx / movzx — preserve.
             spacer = " " * max(8 - len(opname), 1)
             new_raw = (
@@ -12851,19 +12849,10 @@ class PeepholeOptimizer:
             if not self._reg_dead_after(out, i + 2, idx_reg):
                 i += 1
                 continue
-            # Compute new displacement.
-            new_disp = imm_val * scale + disp
             indent = self._extract_indent(b.raw)
-            if new_disp == 0:
-                new_src = f"{size_prefix}[{base_reg}]"
-            elif new_disp > 0:
-                new_src = (
-                    f"{size_prefix}[{base_reg} + {new_disp}]"
-                )
-            else:
-                new_src = (
-                    f"{size_prefix}[{base_reg} - {-new_disp}]"
-                )
+            new_src = size_prefix + self._folded_address(
+                base_reg, imm_val * scale + disp
+            )
             new_raw = f"{indent}push    {new_src}"
             new_line = Line(
                 raw=new_raw, kind="instr", op="push",
